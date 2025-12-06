@@ -189,6 +189,7 @@ __global__ void preprocessCUDA(int P, int D, int M,
 	float3 p_view;
 	if (!in_frustum(idx, orig_points, viewmatrix, projmatrix, prefiltered, p_view))
 		return;
+		
 
 	// Transform point by projecting
 	float3 p_orig = { orig_points[3 * idx], orig_points[3 * idx + 1], orig_points[3 * idx + 2] };
@@ -266,6 +267,297 @@ __global__ void preprocessCUDA(int P, int D, int M,
 
 
 	tiles_touched[idx] = (rect_max.y - rect_min.y) * (rect_max.x - rect_min.x);
+}
+
+// CSE412
+template<int C>
+__global__ void preprocessAndDuplicateCUDA(int P, int D, int M,
+	const float* orig_points,
+	const glm::vec3* scales,
+	const float scale_modifier,
+	const glm::vec4* rotations,
+	const float* opacities,
+	const float* shs,
+	bool* clamped,
+	const float* cov3D_precomp,
+	const float* colors_precomp,
+	const float* viewmatrix,
+	const float* projmatrix,
+	const glm::vec3* cam_pos,
+	const int W, int H,
+	const float tan_fovx, float tan_fovy,
+	const float focal_x, float focal_y,
+	int* radii,
+	float2* points_xy_image,
+	float* depths,
+	float* cov3Ds,
+	float* rgb,
+	float4* conic_opacity,
+	const dim3 grid,
+	bool prefiltered,
+	bool antialiasing,
+	uint32_t* global_offset,
+	uint64_t* gaussian_keys,
+	uint32_t* gaussian_values,
+	int block_x, int block_y)
+{
+	int lane = threadIdx.y * blockDim.x + threadIdx.x;
+	int warp_id = blockIdx.x * blockDim.z + threadIdx.z;
+	int idx = warp_id * 32 + lane;
+
+	bool point_valid = false;
+	float opacity;
+	float3 p_view;
+    float3 p_orig;
+    float4 p_hom;
+    float3 p_proj;
+    const float* cov3D;
+    float3 cov;
+    float h_convolution_scaling = 1.0f;
+    float3 conic;
+    int width, height;
+    int2 ext_rect;
+    float ln2 = 0.69314718055f;
+    float log2_opacity;
+    float power;
+    float2 point_image;
+    uint2 rect_min, rect_max;
+    int tiles_hit = 0;
+
+	if (idx < P)
+	{
+		do {
+			opacity = opacities[idx];
+			if (255.0f * opacity < 1.0f)
+				break;
+
+			// Initialize radius and touched tiles to 0. If this isn't changed,
+			// this Gaussian will not be processed further.
+			radii[idx] = 0;
+
+			// Perform near culling, quit if outside.
+			if (!in_frustum(idx, orig_points, viewmatrix, projmatrix, prefiltered, p_view))
+				break;
+
+			if (p_view.z <= 0.2f)
+				break;
+
+			// Transform point by projecting
+			p_orig = { orig_points[3 * idx], orig_points[3 * idx + 1], orig_points[3 * idx + 2] };
+			p_hom = transformPoint4x4(p_orig, projmatrix);
+			float p_w = 1.0f / (p_hom.w + 0.0000001f);
+			p_proj = { p_hom.x * p_w, p_hom.y * p_w, p_hom.z * p_w };
+
+			// If 3D covariance matrix is precomputed, use it, otherwise compute
+			// from scaling and rotation parameters.
+			if (cov3D_precomp != nullptr)
+			{
+				cov3D = cov3D_precomp + idx * 6;
+			}
+			else
+			{
+				computeCov3D(scales[idx], scale_modifier, rotations[idx], cov3Ds + idx * 6);
+				cov3D = cov3Ds + idx * 6;
+			}
+
+			// Compute 2D screen-space covariance matrix
+			cov = computeCov2D(p_orig, focal_x, focal_y, tan_fovx, tan_fovy, cov3D, viewmatrix);
+
+			constexpr float h_var = 0.3f;
+			const float det_cov = cov.x * cov.z - cov.y * cov.y;
+			cov.x += h_var;
+			cov.z += h_var;
+			const float det_cov_plus_h_cov = cov.x * cov.z - cov.y * cov.y;
+
+			if(antialiasing)
+				h_convolution_scaling = sqrt(max(0.000025f, det_cov / det_cov_plus_h_cov)); // max for numerical stability
+
+			// Invert covariance (EWA algorithm)
+			const float det = det_cov_plus_h_cov;
+
+			if (det == 0.0f)
+				break;
+			float det_inv = 1.f / det;
+			conic = { cov.z * det_inv, -cov.y * det_inv, cov.x * det_inv };
+
+			// Compute extent in screen space (by finding eigenvalues of
+			// 2D covariance matrix). Use extent to compute a bounding rectangle
+			// of screen-space tiles that this Gaussian overlaps with. Quit if
+			// rectangle covers 0 tiles. 
+			// float mid = 0.5f * (cov.x + cov.z);
+			// float lambda1 = mid + sqrt(max(0.1f, mid * mid - det));
+			// float lambda2 = mid - sqrt(max(0.1f, mid * mid - det));
+			// float my_radius = ceil(3.f * sqrt(max(lambda1, lambda2)));
+
+			log2_opacity = fast_lg2_f32(opacity);
+			power = ln2 * 8.0f + ln2 * log2_opacity;
+
+			// float power = 4.5f;
+
+			width = (int)(1.414214f * fast_sqrt_f32(cov.x * power) + 1.0f);
+			height = (int)(1.414214f * fast_sqrt_f32(cov.z * power) + 1.0f);
+			ext_rect = {width, height};
+
+			point_image = { ndc2Pix(p_proj.x, W), ndc2Pix(p_proj.y, H) };
+			getRect(point_image, ext_rect, rect_min, rect_max, grid);
+			tiles_hit = (rect_max.x - rect_min.x) * (rect_max.y - rect_min.y);
+			if (tiles_hit == 0)
+				break;
+		} while(false);
+	}
+
+	// If colors have been precomputed, use them, otherwise convert
+	// spherical harmonics coefficients to RGB color.
+	if (colors_precomp == nullptr)
+	{
+		glm::vec3 result = computeColorFromSH(idx, D, M, (glm::vec3*)orig_points, *cam_pos, shs, clamped);
+		rgb[idx * C + 0] = result.x;
+		rgb[idx * C + 1] = result.y;
+		rgb[idx * C + 2] = result.z;
+	}
+
+	// Store some useful helper data for the next steps.
+	// depths[idx] = p_view.z;
+	// radii[idx] = max(width, height);
+	// points_xy_image[idx] = point_image;
+	// Inverse 2D covariance and opacity neatly pack into one float4
+	// float opacity = opacities[idx];
+
+	// conic_opacity[idx] = { conic.x, conic.y, conic.z, opacity * h_convolution_scaling };
+    
+	// CSE412 - Pixel trimming
+	point_valid = tiles_hit > 0;
+	bool single_tile = point_valid && tiles_hit == 1;
+
+	if (single_tile)
+	{
+		int2 pix_min = { rect_min.x * block_x, rect_min.y * block_y };
+		int2 pix_max = { pix_min.x + block_x - 1, pix_min.y + block_y - 1 };
+		bool valid = block_contains_center(pix_min, pix_max, point_image) ||
+			block_intersect_ellipse(pix_min, pix_max, point_image, conic, power);
+
+		// bool valid = true; // DEBUG
+		if (valid)
+		{
+			uint64_t key = rect_min.y * grid.x + rect_min.x;
+			key <<= 32;
+			key |= __float_as_uint(p_view.z);
+			int offset = atomicAdd(global_offset, 1);
+			gaussian_keys[offset] = key;
+			gaussian_values[offset] = idx;
+		}
+		point_valid = false;
+	}
+
+	// Generate no key/value pair for invisible Gaussians
+	int multi_tiles = __ballot_sync(~0, point_valid);
+	bool vertex_valid = single_tile;
+	while (multi_tiles)
+	{
+		int i = __ffs(multi_tiles) - 1;
+		multi_tiles &= multi_tiles - 1;
+		// Find this Gaussian's offset in buffer for writing keys/values.
+		float2 my_point_image = {
+			__shfl_sync(~0, point_image.x, i),
+			__shfl_sync(~0, point_image.y, i)
+		};
+		float3 my_conic = {
+			__shfl_sync(~0, conic.x, i),
+			__shfl_sync(~0, conic.y, i),
+			__shfl_sync(~0, conic.z, i),
+		};
+		int2 my_rect_min = {
+			__shfl_sync(~0, rect_min.x, i),
+			__shfl_sync(~0, rect_min.y, i)
+		};
+		int2 my_rect_max = {
+			__shfl_sync(~0, rect_max.x, i),
+			__shfl_sync(~0, rect_max.y, i)
+		};
+		float my_depth = __shfl_sync(~0, p_view.z, i);
+		float my_power = __shfl_sync(~0, power, i);
+		int idx = warp_id * 32 + i;
+
+		// For each tile that the bounding rect overlaps, emit a
+		// key/value pair. The key is |  tile ID  |      depth      |,
+		// and the value is the ID of the Gaussian. Sorting the values
+		// with this key yields Gaussian IDs in a list, such that they
+		// are first sorted by tile and then by depth.
+		for (int y0 = my_rect_min.y; y0 < my_rect_max.y; y0 += blockDim.y)   //循环迭代tile范围，为每个tile生成键值对
+		{
+			int y = y0 + threadIdx.y;
+			for (int x0 = my_rect_min.x; x0 < my_rect_max.x; x0 += blockDim.x)
+			{
+				int x = x0 + threadIdx.x;
+				bool valid = y < my_rect_max.y && x < my_rect_max.x;
+
+				if (valid)
+				{
+					int2 pix_min = { x * block_x, y * block_y };
+					int2 pix_max = { pix_min.x + block_x - 1, pix_min.y + block_y - 1 };
+					valid = block_contains_center(pix_min, pix_max, my_point_image) ||
+						block_intersect_ellipse(pix_min, pix_max, my_point_image, my_conic, my_power);
+
+					// valid = true;
+				}
+
+				int mask = __ballot_sync(~0, valid);
+				if (mask == 0)
+				{
+					continue;
+				}
+				int my_offset;
+				if (lane == 0)
+				{
+					my_offset = atomicAdd(global_offset, __popc(mask));
+				}
+				vertex_valid = vertex_valid || i == lane;
+				int count = __popc(mask & ((1 << lane) - 1));
+				uint64_t key = y * grid.x + x;
+				key <<= 32;
+				key |= __float_as_uint(my_depth);
+				my_offset = __shfl_sync(~0, my_offset, 0);
+				if (valid)
+				{
+					gaussian_keys[my_offset + count] = key;
+					gaussian_values[my_offset + count] = idx;
+				}
+			}
+		}
+	}
+
+	// if (point_valid) { // multi-tile
+	// 	for (int y = rect_min.y; y < rect_max.y; y++)
+	// 	{
+	// 		for (int x = rect_min.x; x < rect_max.x; x++)
+	// 		{
+	// 			int2 pix_min = { x * block_x, y * block_y };
+	// 			int2 pix_max = { pix_min.x + block_x - 1, pix_min.y + block_y - 1 };
+	// 			bool valid = block_contains_center(pix_min, pix_max, point_image) ||
+	// 					block_intersect_ellipse(pix_min, pix_max, point_image, conic, power);
+				
+	// 			// bool valid = true; // DEBUG
+
+	// 			if (valid) {
+	// 				int offset = atomicAdd(global_offset, 1);
+	// 				uint64_t key = y * grid.x + x;
+	// 				key <<= 32;
+	// 				key |= *((uint32_t*)&depths[idx]);
+	// 				gaussian_keys[offset] = key;
+	// 				gaussian_values[offset] = idx;
+	// 			}
+	// 		}
+	// 	}
+	// }
+
+	if (vertex_valid) {
+		depths[idx] = p_view.z;
+		radii[idx] = max(width, height);
+		points_xy_image[idx] = point_image;
+		// Inverse 2D covariance and opacity neatly pack into one float4
+
+		conic_opacity[idx] = { conic.x, conic.y, conic.z, opacity * h_convolution_scaling };
+	}
 }
 
 // Main rasterization method. Collaboratively works on one tile per
@@ -481,4 +773,66 @@ void FORWARD::preprocess(int P, int D, int M,
 		prefiltered,
 		antialiasing
 		);
+}
+
+void FORWARD::preprocessAndDuplicate(int P, int D, int M,
+	const float* means3D,
+	const glm::vec3* scales,
+	const float scale_modifier,
+	const glm::vec4* rotations,
+	const float* opacities,
+	const float* shs,
+	bool* clamped,
+	const float* cov3D_precomp,
+	const float* colors_precomp,
+	const float* viewmatrix,
+	const float* projmatrix,
+	const glm::vec3* cam_pos,
+	const int W, int H,
+	const float focal_x, float focal_y,
+	const float tan_fovx, float tan_fovy,
+	int* radii,
+	float2* means2D,
+	float* depths,
+	float* cov3Ds,
+	float* rgb,
+	float4* conic_opacity,
+	const dim3 grid,
+	bool prefiltered,
+	bool antialiasing,
+	uint32_t* global_offset,
+	uint64_t* gaussian_keys,
+	uint32_t* gaussian_values)
+{
+	preprocessAndDuplicateCUDA<NUM_CHANNELS><<<(P + 127) / 128, dim3(8, 4, 4)>>>(
+        P, D, M,
+        means3D,
+        scales,
+        scale_modifier,
+        rotations,
+        opacities,
+        shs,
+        clamped,
+        cov3D_precomp,
+        colors_precomp,
+        viewmatrix,
+        projmatrix,
+        cam_pos,
+        W, H,
+        tan_fovx, tan_fovy,
+        focal_x, focal_y,
+        radii,
+        means2D,
+        depths,
+        cov3Ds,
+        rgb,
+        conic_opacity,
+        grid,
+        prefiltered,
+        antialiasing,
+        global_offset,
+        gaussian_keys,
+        gaussian_values,
+		BLOCK_X, BLOCK_Y
+    );
 }

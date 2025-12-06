@@ -66,6 +66,76 @@ __forceinline__ __device__ void getRect(const float2 p, int2 ext_rect, uint2& re
 	};
 }
 
+// CSE412 using PTX inline asm
+__forceinline__ __device__ float fast_sqrt_f32(float x)
+{
+	float y;
+	asm volatile("sqrt.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+	return y;
+}
+
+__forceinline__ __device__ float fast_lg2_f32(float x)
+{
+	float y;
+	asm volatile("lg2.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+	return y;
+}
+
+__forceinline__ __device__ bool segment_intersect_ellipse(float a, float b, float c, float d, float l, float r)
+{
+	float delta = b * b - 4.0f * a * c;
+	// return delta >= 0.0f && t1 <= sqrt(delta) && t2 >= -sqrt(delta)
+	float t1 = (l - d) * (2.0f * a) + b;
+	float t2 = (r - d) * (2.0f * a) + b;
+	return delta >= 0.0f && (t1 <= 0.0f || t1 * t1 <= delta) && (t2 >= 0.0f || t2 * t2 <= delta);
+}
+
+__forceinline__ __device__ bool block_contains_center(int2 pix_min, int2 pix_max, float2 center)
+{
+	return center.x >= pix_min.x && center.x <= pix_max.x && center.y >= pix_min.y && center.y <= pix_max.y;
+}
+
+__forceinline__ __device__ bool block_intersect_ellipse(int2 pix_min, int2 pix_max, float2 center, float3 conic, float power)
+{
+	float a, b, c, dx, dy;
+	float w = 2.0f * power;
+
+	if (center.x * 2.0f < pix_min.x + pix_max.x)
+	{
+		dx = center.x - pix_min.x;
+	}
+	else
+	{
+		dx = center.x - pix_max.x;
+	}
+	a = conic.z;
+	b = -2.0f * conic.y * dx;
+	c = conic.x * dx * dx - w;
+
+	if (segment_intersect_ellipse(a, b, c, center.y, pix_min.y, pix_max.y))
+	{
+		return true;
+	}
+
+	if (center.y * 2.0f < pix_min.y + pix_max.y)
+	{
+		dy = center.y - pix_min.y;
+	}
+	else
+	{
+		dy = center.y - pix_max.y;
+	}
+	a = conic.x;
+	b = -2.0f * conic.y * dy;
+	c = conic.z * dy * dy - w;
+
+	if (segment_intersect_ellipse(a, b, c, center.x, pix_min.x, pix_max.x))
+	{
+		return true;
+	}
+
+	return false;
+}
 
 __forceinline__ __device__ float3 transformPoint4x3(const float3& p, const float* matrix)
 {
